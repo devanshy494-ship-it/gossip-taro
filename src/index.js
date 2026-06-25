@@ -10,6 +10,8 @@ const {
   saveGroupExchange,
   clearDm,
   clearGroup,
+  getProfile,
+  clearProfile,
 } = require("./memory");
 const { isDM, isGroup, shouldRespondInGroup, cleanMessage } = require("./triggers");
 
@@ -18,15 +20,36 @@ const bot = new Telegraf(process.env.TELEGRAM_BOT_TOKEN);
 let BOT_ID = null;
 let BOT_USERNAME = null;
 
-// ── Logger ────────────────────────────────────────────────────────────────────
-// Every log line looks like:
-// [2025-06-21 14:32:01] [DM]    Dev (123456789) → "yo taro whats up"
-// [2025-06-21 14:32:02] [DM]    Dev (123456789) ← gemini replied (312ms)
-// [2025-06-21 14:32:05] [GROUP] Dev (123456789) in "Squad Chat" (-100123) [keyword] → "taro explain quantum"
-// [2025-06-21 14:32:06] [GROUP] Dev (123456789) in "Squad Chat" (-100123) ← groq replied (891ms)
-// [2025-06-21 14:32:10] [CMD]   Dev (123456789) used /reset in DM
-// [2025-06-21 14:32:15] [SPAM]  Dev (123456789) rate limited in DM (8 msgs/min)
+// Admin user IDs — add your Telegram user ID here
+// Get your ID by messaging @userinfobot on Telegram
+const ADMIN_IDS = (process.env.ADMIN_IDS || "")
+  .split(",")
+  .map((id) => parseInt(id.trim()))
+  .filter(Boolean);
 
+// ── Stats tracking ────────────────────────────────────────────────────────────
+const stats = {
+  totalMessages: 0,
+  messagesPerProvider: { gemini: 0, groq: 0, openrouter: 0, cloudflare: 0 },
+  uniqueUsers: new Set(),
+  uniqueGroups: new Set(),
+  messagesPerUser: new Map(),   // userId → count
+  startTime: Date.now(),
+};
+
+function trackMessage(ctx, provider) {
+  stats.totalMessages++;
+  if (provider) stats.messagesPerProvider[provider] = (stats.messagesPerProvider[provider] || 0) + 1;
+  stats.uniqueUsers.add(ctx.from.id);
+  if (isGroup(ctx.message)) stats.uniqueGroups.add(ctx.chat.id);
+  const prev = stats.messagesPerUser.get(ctx.from.id) || 0;
+  stats.messagesPerUser.set(ctx.from.id, prev + 1);
+}
+
+// All users who've ever messaged (for broadcast)
+const allUserIds = new Set();
+
+// ── Logger ────────────────────────────────────────────────────────────────────
 function timestamp() {
   return new Date().toISOString().replace("T", " ").slice(0, 19);
 }
@@ -46,70 +69,45 @@ function chatTag(ctx) {
 }
 
 const log = {
-  // User sent a message Taro is responding to
   msg: (ctx, type, text, trigger = null) => {
     const triggerStr = trigger ? ` [${trigger}]` : "";
     const preview = text.length > 60 ? text.slice(0, 60) + "…" : text;
     console.log(`[${timestamp()}] [${type}]${" ".repeat(Math.max(1, 7 - type.length))}${userTag(ctx)} in ${chatTag(ctx)}${triggerStr} → "${preview}"`);
   },
-
-  // Taro replied successfully
   reply: (ctx, type, provider, ms) => {
     console.log(`[${timestamp()}] [${type}]${" ".repeat(Math.max(1, 7 - type.length))}${userTag(ctx)} in ${chatTag(ctx)} ← ${provider} replied (${ms}ms)`);
   },
-
-  // AI failed to respond
   fail: (ctx, type, reason) => {
     console.log(`[${timestamp()}] [FAIL]   ${userTag(ctx)} in ${chatTag(ctx)} — ${reason}`);
   },
-
-  // Command used
   cmd: (ctx, command) => {
     const where = isDM(ctx.message) ? "DM" : `group ${chatTag(ctx)}`;
     console.log(`[${timestamp()}] [CMD]    ${userTag(ctx)} used ${command} in ${where}`);
   },
-
-  // Rate limited
   spam: (ctx, count) => {
     const where = isDM(ctx.message) ? "DM" : `group ${chatTag(ctx)}`;
     console.log(`[${timestamp()}] [SPAM]   ${userTag(ctx)} rate limited in ${where} (${count} msgs/min)`);
   },
-
-  // Bot triggered in group but ignored (not a trigger)
-  ignore: (chatId, userId, reason) => {
-    // silent — don't log ignored messages, too noisy
-  },
-
-  // Bot startup / system events
   sys: (msg) => {
     console.log(`[${timestamp()}] [SYS]    ${msg}`);
   },
 };
 
 // ── Per-user rate limiting ────────────────────────────────────────────────────
-// Tracks message counts per user per minute window
-const rateLimitMap = new Map(); // userId → { count, windowStart }
-const RATE_LIMIT_DM = 10;      // max msgs per minute in DM
-const RATE_LIMIT_GROUP = 15;   // max msgs per minute in groups (shared across groups)
+const rateLimitMap = new Map();
+const RATE_LIMIT_DM = 10;
+const RATE_LIMIT_GROUP = 15;
 
 function isRateLimited(userId, isDmChat) {
   const now = Date.now();
   const limit = isDmChat ? RATE_LIMIT_DM : RATE_LIMIT_GROUP;
   const entry = rateLimitMap.get(userId) || { count: 0, windowStart: now };
-
-  // Reset window if 60s has passed
-  if (now - entry.windowStart > 60_000) {
-    entry.count = 0;
-    entry.windowStart = now;
-  }
-
+  if (now - entry.windowStart > 60_000) { entry.count = 0; entry.windowStart = now; }
   entry.count++;
   rateLimitMap.set(userId, entry);
-
   return entry.count > limit ? entry.count : false;
 }
 
-// Clean up rate limit map every 5 min to avoid memory leak
 setInterval(() => {
   const now = Date.now();
   for (const [userId, entry] of rateLimitMap.entries()) {
@@ -117,7 +115,7 @@ setInterval(() => {
   }
 }, 5 * 60 * 1000);
 
-// ── Keep-alive server (Render free tier) ─────────────────────────────────────
+// ── Keep-alive server ─────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
 const RENDER_URL = process.env.RENDER_EXTERNAL_URL;
 
@@ -163,12 +161,31 @@ async function sendReply(ctx, text, replyToId = null) {
   for (const chunk of chunks) await ctx.reply(chunk, options);
 }
 
+function isAdmin(ctx) {
+  return ADMIN_IDS.includes(ctx.from.id);
+}
+
+function uptimeString() {
+  const ms = Date.now() - stats.startTime;
+  const h = Math.floor(ms / 3600000);
+  const m = Math.floor((ms % 3600000) / 60000);
+  return `${h}h ${m}m`;
+}
+
+// ── AI helper for commands ─────────────────────────────────────────────────────
+async function quickAI(prompt) {
+  const messages = [{ role: "user", content: prompt }];
+  const { reply } = await getAIResponse(messages);
+  return reply;
+}
+
 // ── Handle DM ─────────────────────────────────────────────────────────────────
 async function handleDM(ctx) {
   const userId = ctx.from.id;
   const text = ctx.message.text;
 
-  // Rate limit check
+  allUserIds.add(userId);
+
   const count = isRateLimited(userId, true);
   if (count) {
     log.spam(ctx, count);
@@ -184,6 +201,7 @@ async function handleDM(ctx) {
     const messages = buildDmMessages(userId, text);
     const { reply, provider } = await getAIResponse(messages);
     saveDmExchange(userId, text, reply);
+    trackMessage(ctx, provider);
     log.reply(ctx, "DM", provider, Date.now() - start);
     await sendReply(ctx, reply);
   } catch (err) {
@@ -200,7 +218,8 @@ async function handleGroup(ctx, trigger) {
   const rawText = ctx.message.text;
   const text = cleanMessage(rawText, BOT_USERNAME);
 
-  // Rate limit check
+  allUserIds.add(userId);
+
   const count = isRateLimited(userId, false);
   if (count) {
     log.spam(ctx, count);
@@ -218,6 +237,7 @@ async function handleGroup(ctx, trigger) {
     const messages = buildGroupMessages(chatId, userId, enrichedText);
     const { reply, provider } = await getAIResponse(messages);
     saveGroupExchange(chatId, userId, enrichedText, reply);
+    trackMessage(ctx, provider);
     log.reply(ctx, "GROUP", provider, Date.now() - start);
     await sendReply(ctx, reply, ctx.message.message_id);
   } catch (err) {
@@ -227,10 +247,11 @@ async function handleGroup(ctx, trigger) {
 }
 
 // ── Commands ──────────────────────────────────────────────────────────────────
+
 bot.command("start", async (ctx) => {
   log.cmd(ctx, "/start");
+  allUserIds.add(ctx.from.id);
   const firstName = ctx.from?.first_name || "human";
-
   if (isDM(ctx.message)) {
     clearDm(ctx.from.id);
     await ctx.reply(
@@ -260,7 +281,250 @@ bot.command("help", async (ctx) => {
   const groupInfo = isGroupChat
     ? `\n\nin groups i respond when:\n• you say "taro" anywhere\n• you mention @${BOT_USERNAME}\n• you reply to one of my messages`
     : "";
-  await ctx.reply(`/start — wake me up\n/reset — wipe my memory\n/help — this thing${groupInfo}`);
+  await ctx.reply(
+    `/start — wake me up\n/reset — wipe my memory\n/help — this thing\n/roast — get roasted\n/vibe — chaotic life advice\n/fortune — unhinged fortune cookie\n/ask [question] — ask me anything\n/debate [topic] — i argue both sides\n/ship [person1] [person2] — i rate the ship${groupInfo}`
+  );
+});
+
+// /roast — roasts the user based on their memory profile
+bot.command("roast", async (ctx) => {
+  log.cmd(ctx, "/roast");
+  await ctx.sendChatAction("typing");
+
+  const userId = ctx.from.id;
+  const firstName = ctx.from.first_name || "this person";
+  const facts = getProfile(userId);
+
+  const factStr = facts.length > 0
+    ? `Here's what you know about them:\n${facts.map(f => `• ${f}`).join("\n")}`
+    : `You don't know much about them yet. Roast them for being mysterious and not sharing anything.`;
+
+  const prompt = `You are Gossip Taro — witty, sarcastic, gen-z chaos gremlin. 
+Roast ${firstName} in your signature style. Affectionate but merciless. 3-5 punchy lines. No essays.
+${factStr}
+Make it personal if you have facts. Make it absurdly generic if you don't. Either way, commit.`;
+
+  try {
+    const reply = await quickAI(prompt);
+    await sendReply(ctx, reply, isGroup(ctx.message) ? ctx.message.message_id : null);
+  } catch {
+    await sendReply(ctx, "bro i tried to roast you and my brain short-circuited. you're so unroastable it broke me.");
+  }
+});
+
+// /vibe — random unhinged life advice
+bot.command("vibe", async (ctx) => {
+  log.cmd(ctx, "/vibe");
+  await ctx.sendChatAction("typing");
+
+  const prompt = `You are Gossip Taro — witty, sarcastic, gen-z chaos gremlin.
+Give one piece of unhinged but accidentally profound life advice. 
+2-3 sentences max. Make it weird. Make it oddly true. No hashtags, no emojis spam, max 1 emoji.`;
+
+  try {
+    const reply = await quickAI(prompt);
+    await sendReply(ctx, reply, isGroup(ctx.message) ? ctx.message.message_id : null);
+  } catch {
+    await sendReply(ctx, "the vibe today is: chaos. you already knew that.");
+  }
+});
+
+// /fortune — chaotic fortune cookie
+bot.command("fortune", async (ctx) => {
+  log.cmd(ctx, "/fortune");
+  await ctx.sendChatAction("typing");
+
+  const prompt = `You are Gossip Taro — witty, sarcastic, gen-z chaos gremlin.
+Give a fortune cookie prediction in your style. 1-2 sentences. 
+Make it cryptic, slightly unhinged, and oddly specific. Like a fortune cookie written by someone who knows too much.`;
+
+  try {
+    const reply = await quickAI(prompt);
+    await sendReply(ctx, `🔮 ${reply}`, isGroup(ctx.message) ? ctx.message.message_id : null);
+  } catch {
+    await sendReply(ctx, "🔮 the future is blurry rn. try again when mercury isn't in retrograde.");
+  }
+});
+
+// /ask [question] — explicit question command (good for groups)
+bot.command("ask", async (ctx) => {
+  log.cmd(ctx, "/ask");
+  const userId = ctx.from.id;
+  const question = ctx.message.text.replace(/^\/ask\s*/i, "").trim();
+
+  if (!question) {
+    await sendReply(ctx, "bro you forgot the actual question 💀 try /ask [your question]");
+    return;
+  }
+
+  await ctx.sendChatAction("typing");
+  log.msg(ctx, "CMD", `/ask ${question}`);
+
+  const start = Date.now();
+  try {
+    const messages = buildDmMessages(userId, question);
+    const { reply, provider } = await getAIResponse(messages);
+    saveDmExchange(userId, question, reply);
+    trackMessage(ctx, provider);
+    log.reply(ctx, "CMD", provider, Date.now() - start);
+    await sendReply(ctx, reply, isGroup(ctx.message) ? ctx.message.message_id : null);
+  } catch {
+    await sendReply(ctx, randomFrom(ERROR_MESSAGES), isGroup(ctx.message) ? ctx.message.message_id : null);
+  }
+});
+
+// /debate [topic] — taro argues both sides
+bot.command("debate", async (ctx) => {
+  log.cmd(ctx, "/debate");
+  const topic = ctx.message.text.replace(/^\/debate\s*/i, "").trim();
+
+  if (!topic) {
+    await sendReply(ctx, "debate what bestie 💀 try /debate [topic]");
+    return;
+  }
+
+  await ctx.sendChatAction("typing");
+
+  const prompt = `You are Gossip Taro — witty, sarcastic, gen-z chaos gremlin.
+Debate both sides of this topic: "${topic}"
+Format:
+🟢 FOR: [2 sentences max, genuinely compelling]
+🔴 AGAINST: [2 sentences max, equally compelling]
+💀 TARO'S TAKE: [1 sentence of your actual chaotic opinion]
+Keep it punchy. No walls of text.`;
+
+  try {
+    const reply = await quickAI(prompt);
+    await sendReply(ctx, reply, isGroup(ctx.message) ? ctx.message.message_id : null);
+  } catch {
+    await sendReply(ctx, "my debate brain exploded. both sides bad. moving on.");
+  }
+});
+
+// /ship [person1] [person2] — rates the ship
+bot.command("ship", async (ctx) => {
+  log.cmd(ctx, "/ship");
+  const args = ctx.message.text.replace(/^\/ship\s*/i, "").trim();
+
+  if (!args) {
+    await sendReply(ctx, "ship WHO bestie 💀 try /ship [person1] [person2]");
+    return;
+  }
+
+  await ctx.sendChatAction("typing");
+
+  const prompt = `You are Gossip Taro — witty, sarcastic, gen-z chaos gremlin.
+Rate and roast this ship: "${args}"
+Give a compatibility score out of 100 (be dramatic about it), then 2-3 sentences of chaotic analysis.
+Format: [score]% compatible — then your take. Keep it fun and unhinged.`;
+
+  try {
+    const reply = await quickAI(prompt);
+    await sendReply(ctx, `💘 ${reply}`, isGroup(ctx.message) ? ctx.message.message_id : null);
+  } catch {
+    await sendReply(ctx, "💘 the ship sailed and immediately hit an iceberg. iconic.");
+  }
+});
+
+// /stats — admin only
+bot.command("stats", async (ctx) => {
+  log.cmd(ctx, "/stats");
+
+  if (!isAdmin(ctx)) {
+    await sendReply(ctx, "nah that's admin only bestie 👀");
+    return;
+  }
+
+  const providerStats = Object.entries(stats.messagesPerProvider)
+    .filter(([, count]) => count > 0)
+    .map(([name, count]) => `  ${name}: ${count}`)
+    .join("\n") || "  none yet";
+
+  // top 5 users by message count
+  const topUsers = [...stats.messagesPerUser.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([id, count], i) => `  ${i + 1}. user ${id}: ${count} msgs`)
+    .join("\n") || "  none yet";
+
+  const text = `📊 Gossip Taro Stats\n\n` +
+    `⏱ Uptime: ${uptimeString()}\n` +
+    `💬 Total messages: ${stats.totalMessages}\n` +
+    `👤 Unique users: ${stats.uniqueUsers.size}\n` +
+    `👥 Unique groups: ${stats.uniqueGroups.size}\n\n` +
+    `🤖 Provider usage:\n${providerStats}\n\n` +
+    `🏆 Top users:\n${topUsers}`;
+
+  await sendReply(ctx, text);
+});
+
+// /broadcast — admin only, sends message to all known users
+bot.command("broadcast", async (ctx) => {
+  log.cmd(ctx, "/broadcast");
+
+  if (!isAdmin(ctx)) {
+    await sendReply(ctx, "nah that's admin only bestie 👀");
+    return;
+  }
+
+  if (!isDM(ctx.message)) {
+    await sendReply(ctx, "use /broadcast in DM only");
+    return;
+  }
+
+  const message = ctx.message.text.replace(/^\/broadcast\s*/i, "").trim();
+  if (!message) {
+    await sendReply(ctx, "what am i broadcasting? try /broadcast [your message]");
+    return;
+  }
+
+  const userList = [...allUserIds];
+  if (userList.length === 0) {
+    await sendReply(ctx, "no users to broadcast to yet.");
+    return;
+  }
+
+  await sendReply(ctx, `broadcasting to ${userList.length} users...`);
+
+  let sent = 0;
+  let failed = 0;
+  for (const userId of userList) {
+    try {
+      await bot.telegram.sendMessage(userId, `📢 ${message}`);
+      sent++;
+    } catch {
+      failed++;
+    }
+    // small delay to avoid Telegram flood limits
+    await new Promise((r) => setTimeout(r, 50));
+  }
+
+  log.sys(`Broadcast sent: ${sent} delivered, ${failed} failed`);
+  await sendReply(ctx, `done. sent: ${sent} ✅  failed: ${failed} ❌`);
+});
+
+// /clearall — admin only, nuclear memory wipe
+bot.command("clearall", async (ctx) => {
+  log.cmd(ctx, "/clearall");
+
+  if (!isAdmin(ctx)) {
+    await sendReply(ctx, "nah that's admin only bestie 👀");
+    return;
+  }
+
+  if (!isDM(ctx.message)) {
+    await sendReply(ctx, "use /clearall in DM only");
+    return;
+  }
+
+  // Clear all known users' DM memory and profiles
+  for (const userId of allUserIds) {
+    clearDm(userId);
+    clearProfile(userId);
+  }
+
+  log.sys(`Nuclear memory wipe by admin ${ctx.from.id}`);
+  await sendReply(ctx, `💣 all memory wiped for ${allUserIds.size} users. we start fresh.`);
 });
 
 // ── Main message handler ──────────────────────────────────────────────────────
